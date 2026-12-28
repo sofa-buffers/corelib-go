@@ -44,7 +44,7 @@ jobs:
     # the cost -- and a tree that is not formatted never reaches the matrix.
     # `go vet` deliberately did NOT move here: its analysers ship with the
     # toolchain, so it belongs in the matrix, once per version.
-    name: lint (gofmt)
+    name: Lint
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -69,7 +69,7 @@ jobs:
           fi
 
   build-test:
-    name: build & test (Go ${{ matrix.go }})
+    name: Test (Go ${{ matrix.go }})
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -103,6 +103,42 @@ jobs:
       - name: Test (race)
         run: go test -race ./...
 
+  no-strict-utf8:
+    # CORELIB_PLAN §6.4 lets a footprint profile "compile the check out
+    # entirely", and the README documents `-tags sofab_no_strict_utf8` as
+    # exactly that build. A documented build that is never compiled rots: this
+    # leg keeps it building, and keeps its own contract green — the validator is
+    # really folded away, and the wire bytes still survive verbatim.
+    #
+    # It does NOT replace the matrix above. §6.4 is normative that "the target's
+    # CI MUST still build and conformance-test the check-ON configuration", so
+    # the default build stays the one the shared vectors and the differential
+    # fuzzer run in; this is one extra leg beside it, never a substitute.
+    name: Test (without strict UTF-8)
+    needs: [lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+
+      - name: Download modules
+        run: go mod download
+
+      - name: Vet
+        run: go vet -tags sofab_no_strict_utf8 ./...
+
+      - name: Build
+        run: go build -tags sofab_no_strict_utf8 ./...
+
+      - name: Test (race)
+        run: go test -race -tags sofab_no_strict_utf8 ./...
+
   vectors:
     # The shared conformance corpus (assets/test_vectors.json, copied verbatim
     # from corelib-c-cpp -- CORELIB_PLAN §7.1/§8) gets its own job so the run
@@ -118,7 +154,7 @@ jobs:
     #
     # Triggers are the repo-wide ones (see the note on `on:` at the top): the
     # skip cases run on every PR into main and on every commit that lands there.
-    name: shared vector suite
+    name: Test vectors
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -147,42 +183,6 @@ jobs:
           cat "${{ github.workspace }}/vector-summary.txt"
           echo "::endgroup::"
           cat "${{ github.workspace }}/vector-summary.txt" >> "$GITHUB_STEP_SUMMARY"
-
-  no-strict-utf8:
-    # CORELIB_PLAN §6.4 lets a footprint profile "compile the check out
-    # entirely", and the README documents `-tags sofab_no_strict_utf8` as
-    # exactly that build. A documented build that is never compiled rots: this
-    # leg keeps it building, and keeps its own contract green — the validator is
-    # really folded away, and the wire bytes still survive verbatim.
-    #
-    # It does NOT replace the matrix above. §6.4 is normative that "the target's
-    # CI MUST still build and conformance-test the check-ON configuration", so
-    # the default build stays the one the shared vectors and the differential
-    # fuzzer run in; this is one extra leg beside it, never a substitute.
-    name: build & test (-tags sofab_no_strict_utf8)
-    needs: [lint]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          check-latest: true
-
-      - name: Download modules
-        run: go mod download
-
-      - name: Vet
-        run: go vet -tags sofab_no_strict_utf8 ./...
-
-      - name: Build
-        run: go build -tags sofab_no_strict_utf8 ./...
-
-      - name: Test (race)
-        run: go test -race -tags sofab_no_strict_utf8 ./...
 
   coverage:
     name: Coverage
