@@ -13,6 +13,10 @@ name: CI
 # with no PR open runs nothing. Open the PR (or use workflow_dispatch) to get a
 # run. Everything below, the `vectors` job included, follows this rule.
 on:
+  # A new compiler, runtime or runner image can break this library without a
+  # commit here, so the whole pipeline also runs every Monday.
+  schedule:
+    - cron: "30 3 * * 1"
   push:
     branches: [main]
   pull_request:
