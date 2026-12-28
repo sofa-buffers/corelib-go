@@ -1,5 +1,6 @@
 FROM ubuntu:26.04
 
+# renovate: datasource=golang-version depName=go
 ARG GO_VERSION=1.24.4
 
 ENV DEBIAN_FRONTEND=noninteractive
