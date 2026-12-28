@@ -26,7 +26,7 @@ jobs:
   # exactly the shapes that hang rather than fail. Values are ~4x observed.
 
   build:
-    name: Build godoc HTML
+    name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -90,7 +90,7 @@ jobs:
           path: public
 
   deploy:
-    name: Deploy to GitHub Pages
+    name: Deploy
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
