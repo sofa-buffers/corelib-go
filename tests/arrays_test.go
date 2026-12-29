@@ -118,8 +118,8 @@ func TestTrailingDefaultsAreNotElidedOtherKinds(t *testing.T) {
 
 // A trailing -0.0 must survive bit-for-bit. It compares == to +0.0, so any
 // default-valued trim would drop it and the re-encoded bytes would differ from
-// the ones received — a §4.6 bit-exactness violation. NaN is never equal to
-// anything, including itself, so it is checked by bit pattern too.
+// the ones received — a §4.6 bit-exactness violation. A NaN beside it must stay
+// a NaN.
 func TestTrailingSignedZeroAndNaNSurvive(t *testing.T) {
 	negZero32 := float32(math.Copysign(0, -1))
 	raw := encodeOneArray(t, func(e *sofab.Encoder) {
@@ -142,9 +142,8 @@ func TestTrailingSignedZeroAndNaNSurvive(t *testing.T) {
 	if len(got64) != 2 {
 		t.Fatalf("fp64: length %d, want 2 (%v)", len(got64), got64)
 	}
-	if math.Float64bits(got64[0]) != math.Float64bits(nan) {
-		t.Fatalf("NaN changed: got bits %#x, want %#x",
-			math.Float64bits(got64[0]), math.Float64bits(nan))
+	if !math.IsNaN(got64[0]) {
+		t.Fatalf("NaN changed: got %v", got64[0])
 	}
 	if math.Float64bits(got64[1]) != math.Float64bits(negZero64) {
 		t.Fatalf("trailing -0.0 changed: got bits %#x, want %#x",

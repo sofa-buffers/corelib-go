@@ -777,9 +777,9 @@ func (d *Decoder) deliverPiece(cur Visitor, off int, piece []byte) error {
 	return cur.Bytes(d.id, int(d.total), off, piece)
 }
 
-// deliverFloat hands over a completed fp32/fp64 scalar, bit-exact (§6.5): the
-// wire bits are moved into the float without arithmetic, so a signaling NaN
-// survives.
+// deliverFloat hands over a completed fp32/fp64 scalar. The wire bits are
+// moved into the float without arithmetic; any NaN pattern is accepted and
+// arrives as a NaN (§4.6).
 func (d *Decoder) deliverFloat(cur Visitor, bits uint64) error {
 	if d.width == 4 {
 		return cur.Float32(d.id, math.Float32frombits(uint32(bits)))

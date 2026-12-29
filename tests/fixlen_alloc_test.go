@@ -10,6 +10,7 @@ package sofab_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"math"
 	"testing"
@@ -36,30 +37,24 @@ func fp64Payload(n int) []float64 {
 	return out
 }
 
-func encodeFp32Array(t testing.TB, n int) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	e := sofab.NewEncoder(&buf)
-	if err := e.WriteFloat32Array(1, fp32Payload(n)); err != nil {
-		t.Fatalf("WriteFloat32Array: %v", err)
+// fp32ArrayMessage is the payload as field 1, with the bytes put there by hand:
+// the payload holds NaN patterns the encoder never writes.
+func fp32ArrayMessage(n int) []byte {
+	b := binary.AppendUvarint([]byte{1<<3 | 5}, uint64(n))
+	b = append(b, 4<<3)
+	for _, f := range fp32Payload(n) {
+		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(f))
 	}
-	if err := e.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	return buf.Bytes()
+	return b
 }
 
-func encodeFp64Array(t testing.TB, n int) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	e := sofab.NewEncoder(&buf)
-	if err := e.WriteFloat64Array(1, fp64Payload(n)); err != nil {
-		t.Fatalf("WriteFloat64Array: %v", err)
+func fp64ArrayMessage(n int) []byte {
+	b := binary.AppendUvarint([]byte{1<<3 | 5}, uint64(n))
+	b = append(b, 8<<3|1)
+	for _, f := range fp64Payload(n) {
+		b = binary.LittleEndian.AppendUint64(b, math.Float64bits(f))
 	}
-	if err := e.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	return buf.Bytes()
+	return b
 }
 
 // encodeFloatScalars writes n alternating fp32/fp64 scalar fields — the second
@@ -133,8 +128,8 @@ func TestFeedFixlenArrayAllocsDoNotScale(t *testing.T) {
 		name       string
 		small, big []byte
 	}{
-		{"fp32", encodeFp32Array(t, 100), encodeFp32Array(t, 1100)},
-		{"fp64", encodeFp64Array(t, 100), encodeFp64Array(t, 1100)},
+		{"fp32", fp32ArrayMessage(100), fp32ArrayMessage(1100)},
+		{"fp64", fp64ArrayMessage(100), fp64ArrayMessage(1100)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			growth := allocGrowth(t, tc.small, tc.big, func(msg []byte) {
@@ -174,7 +169,7 @@ func TestFeedFloatScalarAllocsDoNotScale(t *testing.T) {
 func TestFixlenArrayBatchedReadIsBitExact(t *testing.T) {
 	const n = 1500 // > one 4096-byte bufio fill for both widths
 	want32, want64 := fp32Payload(n), fp64Payload(n)
-	msg32, msg64 := encodeFp32Array(t, n), encodeFp64Array(t, n)
+	msg32, msg64 := fp32ArrayMessage(n), fp64ArrayMessage(n)
 	readers := map[string]func([]byte) io.Reader{
 		"all-at-once": func(b []byte) io.Reader { return bytes.NewReader(b) },
 		"one-byte":    func(b []byte) io.Reader { return iotest.OneByteReader(bytes.NewReader(b)) },
@@ -193,7 +188,7 @@ func TestFixlenArrayBatchedReadIsBitExact(t *testing.T) {
 				t.Fatalf("len = %d, want %d", len(got), len(want32))
 			}
 			for i := range want32 {
-				if math.Float32bits(got[i]) != math.Float32bits(want32[i]) {
+				if !same32(got[i], math.Float32bits(want32[i])) {
 					t.Fatalf("element %d = %08x, want %08x", i,
 						math.Float32bits(got[i]), math.Float32bits(want32[i]))
 				}
@@ -209,7 +204,7 @@ func TestFixlenArrayBatchedReadIsBitExact(t *testing.T) {
 				t.Fatalf("len = %d, want %d", len(got), len(want64))
 			}
 			for i := range want64 {
-				if math.Float64bits(got[i]) != math.Float64bits(want64[i]) {
+				if !same64(got[i], math.Float64bits(want64[i])) {
 					t.Fatalf("element %d = %016x, want %016x", i,
 						math.Float64bits(got[i]), math.Float64bits(want64[i]))
 				}
@@ -227,8 +222,8 @@ func TestFixlenArrayTruncatedMidBatch(t *testing.T) {
 		name string
 		msg  []byte
 	}{
-		{"fp32", encodeFp32Array(t, n)},
-		{"fp64", encodeFp64Array(t, n)},
+		{"fp32", fp32ArrayMessage(n)},
+		{"fp64", fp64ArrayMessage(n)},
 	} {
 		for _, cut := range []int{1, 2, 3, 5, 17, 400, 1001} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -293,7 +288,7 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 // --- benchmarks (issue #85) --------------------------------------------------
 
 func BenchmarkFeedFp32Array(b *testing.B) {
-	msg := encodeFp32Array(b, 1000)
+	msg := fp32ArrayMessage(1000)
 	b.SetBytes(int64(len(msg)))
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -306,7 +301,7 @@ func BenchmarkFeedFp32Array(b *testing.B) {
 }
 
 func BenchmarkFeedFp64Array(b *testing.B) {
-	msg := encodeFp64Array(b, 1000)
+	msg := fp64ArrayMessage(1000)
 	b.SetBytes(int64(len(msg)))
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -319,7 +314,7 @@ func BenchmarkFeedFp64Array(b *testing.B) {
 }
 
 func BenchmarkAcceptBytesFp32Array(b *testing.B) {
-	msg := encodeFp32Array(b, 1000)
+	msg := fp32ArrayMessage(1000)
 	b.SetBytes(int64(len(msg)))
 	b.ReportAllocs()
 	b.ResetTimer()

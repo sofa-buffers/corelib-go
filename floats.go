@@ -5,7 +5,7 @@ import "unsafe"
 // Bit-exact equality of float arrays (generator#636).
 //
 // The generated encoder omits a field iff its value equals its declared default
-// (MESSAGE_SPEC §2), and floats round-trip bit-for-bit (CORELIB_PLAN §4.6): the
+// (MESSAGE_SPEC §2), and -0.0 is a value of its own (CORELIB_PLAN §4.6): the
 // array [-0.0, 1.5] is NOT the default [0.0, 1.5]. An IEEE elementwise compare
 // (slices.Equal) says it is, because -0.0 == +0.0, and would drop the element
 // from the wire. It would also call a NaN unequal to itself and so re-encode a

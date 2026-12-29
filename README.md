@@ -98,6 +98,7 @@ overflow — is checked on every field regardless; only the content check moves.
 | No dependencies | Standard library only, no `cgo`. |
 | Sticky errors | The encoder records the first failure and turns later writes into no-ops, so generated code can issue a run of writes and check once at `Flush`. |
 | Generics for arrays | `WriteUnsignedArray[T]` / `WriteSignedArray[T]` accept any `~uint8..~uint64` / `~int8..~int64`; float arrays have dedicated methods. |
+| One encoding for NaN | Floats keep their exact bits on the wire, `-0` and subnormals included, except that every NaN is written as the canonical one: `0x7FC00000` (fp32) or `0x7FF8000000000000` (fp64). The decoder accepts any NaN pattern. |
 | Forward/backward compatible | A field the visitor binds nothing to is walked, not built: old readers tolerate new fields, new readers tolerate missing ones. Returning `nil` from `BeginSequence` declines a whole sub-tree. |
 | Canonical sequence framing | `WriteSequenceBeginLazy` holds a sequence header back until the sequence gets content, so an all-default sequence **field** is omitted rather than framed empty — in one forward pass, without buffering. A wrapper-array **element** keeps its frame even when all-default, since element presence carries the array's length; it closes with `WriteSequenceEndKeep`. |
 
