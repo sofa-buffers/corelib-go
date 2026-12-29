@@ -533,7 +533,8 @@ func (g *rowGate) ended() bool { d := g.declined; g.declined = false; return d }
 
 // The matrix collectors: an array whose elements are themselves NATIVE arrays.
 //
-// Each row arrives as ArrayBegin, one element callback per element, ArrayEnd —
+// Each row arrives as ArrayBegin, one element callback per element (or, for a
+// float row, blocks appended to the row the collector names), ArrayEnd —
 // the piecewise shape §6.6.3 requires of the codec — and is assembled here, in
 // the helper layer that is allowed to allocate (§6.6.1). The row grows as
 // elements ACTUALLY ARRIVE rather than being sized from the announced count, so
@@ -738,6 +739,9 @@ func (s *Float32MatrixSeq) ArrayFloat32(_ ID, _ int, v float32) error {
 	return nil
 }
 
+// ArrayFloat32Dest has the row being built filled in blocks.
+func (s *Float32MatrixSeq) ArrayFloat32Dest(ID) *[]float32 { return &s.cur }
+
 // ArrayEnd places the finished row at its element id, unless ArrayBegin
 // declined the row under §7.3 — in which case nothing is measured and nothing
 // is placed.
@@ -790,6 +794,9 @@ func (s *Float64MatrixSeq) ArrayFloat64(_ ID, _ int, v float64) error {
 	s.cur = append(s.cur, v)
 	return nil
 }
+
+// ArrayFloat64Dest has the row being built filled in blocks.
+func (s *Float64MatrixSeq) ArrayFloat64Dest(ID) *[]float64 { return &s.cur }
 
 // ArrayEnd places the finished row at its element id, unless ArrayBegin
 // declined the row under §7.3 — in which case nothing is measured and nothing

@@ -129,7 +129,9 @@ type Visitor interface {
 	// ArraySigned is one element of a signed integer array, already
 	// zigzag-decoded. See ArrayUnsigned for the width bound.
 	ArraySigned(id ID, index int, v int64) error
-	// ArrayFloat32 is one element of an fp32 array. See Float32.
+	// ArrayFloat32 is one element of an fp32 array. See Float32. A visitor that
+	// keeps the array as a slice can have it filled in blocks instead: see
+	// Float32ArrayVisitor.
 	ArrayFloat32(id ID, index int, v float32) error
 	// ArrayFloat64 is one element of an fp64 array. See Float32.
 	ArrayFloat64(id ID, index int, v float64) error
@@ -156,4 +158,28 @@ type Visitor interface {
 	// EndSequence is called on that nested visitor once its scope closes, so a
 	// generated nested object can finalize itself.
 	EndSequence() error
+}
+
+// Float32ArrayVisitor is an optional extension of Visitor: a visitor that keeps
+// an fp32 array as a slice names it here, and the decoder appends the elements
+// to it in blocks instead of making one ArrayFloat32 call for each.
+type Float32ArrayVisitor interface {
+	Visitor
+	// ArrayFloat32Dest returns the slice the elements of the array ArrayBegin has
+	// just announced are appended to, or nil to have them delivered through
+	// ArrayFloat32. It is called once per array that has elements, right after
+	// ArrayBegin accepted it, which is where the count is to be checked and the
+	// slice to be opened.
+	//
+	// The slice grows as its elements arrive, so an array the message truncates
+	// leaves exactly the elements that came. The decoder writes through the
+	// pointer until ArrayEnd, also across calls of Feed, and not after it.
+	ArrayFloat32Dest(id ID) *[]float32
+}
+
+// Float64ArrayVisitor is Float32ArrayVisitor for fp64 arrays.
+type Float64ArrayVisitor interface {
+	Visitor
+	// ArrayFloat64Dest is ArrayFloat32Dest for an fp64 array.
+	ArrayFloat64Dest(id ID) *[]float64
 }

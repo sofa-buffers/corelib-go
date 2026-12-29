@@ -94,7 +94,7 @@ overflow — is checked on every field regardless; only the content check moves.
 | Streaming **out** | `Encoder` writes into an output buffer drained as it fills. The buffer is the caller's (`NewEncoderBuffer` / `NewEncoderSink`, with a start offset for a framing header); `NewEncoder` over an `io.Writer` sizes a fixed scratch window for you, once, at construction. |
 | Streaming **in** | `Decoder.Feed` takes bytes in chunks of any size — one byte included — and returns `Complete` / `Incomplete` / `Invalid` for everything consumed so far. A header, a varint, a payload or an array may be split across any number of calls; the machine suspends and resumes at any byte boundary, and there is no finish step. |
 | One decode surface | The visitor, and nothing else — no pull parser, no iterator, no cursor — and behind it ONE implementation: `Feed`. `AcceptBytes` is a single `Feed` of a whole buffer and `Decoder.FeedFrom` is a read loop over your own scratch buffer. One surface is one place to be correct. |
-| Nothing the decoder hands you is storage | A payload arrives in pieces (`FixlenBegin`, then `String`/`Bytes` with the total, this piece's offset and the piece); an array arrives as `ArrayBegin`, one callback per element, `ArrayEnd`. The decoder therefore sizes nothing from the wire and **allocates nothing at all after construction**. |
+| Nothing the decoder hands you is storage | A payload arrives in pieces (`FixlenBegin`, then `String`/`Bytes` with the total, this piece's offset and the piece); an array arrives as `ArrayBegin`, one callback per element, `ArrayEnd`; a float array may instead be appended straight to a slice the visitor names. The decoder therefore sizes nothing from the wire and **allocates nothing at all after construction**. |
 | No dependencies | Standard library only, no `cgo`. |
 | Sticky errors | The encoder records the first failure and turns later writes into no-ops, so generated code can issue a run of writes and check once at `Flush`. |
 | Generics for arrays | `WriteUnsignedArray[T]` / `WriteSignedArray[T]` accept any `~uint8..~uint64` / `~int8..~int64`; float arrays have dedicated methods. |
@@ -222,6 +222,7 @@ oblige the decoder to build it from a size the sender chose:
 |---|---|
 | `string` / `blob` | `FixlenBegin(id, subtype, total)`, then one or more `String`/`Bytes(id, total, offset, chunk)` — one call when the payload arrives whole, as many as it took to feed when it does not. An empty payload is one call with `total == 0`. |
 | any array | `ArrayBegin(id, kind, count)`, then `ArrayUnsigned` / `ArraySigned` / `ArrayFloat32` / `ArrayFloat64` per element, then `ArrayEnd(id)`. An empty array is `ArrayBegin` straight to `ArrayEnd`; a truncated one never reaches `ArrayEnd`. |
+| a float array, stored in blocks | As above, but a visitor that implements `Float32ArrayVisitor` / `Float64ArrayVisitor` is asked once, after `ArrayBegin`, for the slice to append to. The decoder then copies the elements into it in blocks and makes no call per element, which is many times faster. The slice's length is always the number of elements that arrived. |
 
 `sofab.PayloadAcc` assembles a payload out of its pieces if you want it whole.
 `FixlenBegin` and `ArrayBegin` fire **before any payload byte or element**, which
@@ -360,8 +361,8 @@ buffer is yours: this package sizes no buffer from a stream.
 
 **One decoder, many messages.** Construction is the only allocating step;
 `Reset(v)` rebinds a destination and clears every trace of the message before it,
-allocating nothing. `AcceptBytes` constructs one per call, which is the single
-allocation on that path.
+allocating nothing. `AcceptBytes` takes its decoder from a pool, so it allocates
+one only when the pool is empty.
 
 Whatever a callback receives is valid only until it returns — see
 [Memory handling](#memory-handling).
@@ -486,8 +487,8 @@ small message and a 12 KB one, whole and one byte at a time.
 The decoder's own state is sized once, in `NewDecoder`: the parse stack to
 `MaxDepth`, the landing zone to the widest fixlen element. Nothing on the wire
 chooses those sizes and nothing grows afterwards. `AcceptBytes` constructs a
-decoder per call — the one allocation on that path, and it does not move with
-the message (`TestAcceptBytesAllocatesOnlyItsDecoder`).
+decoder only when its pool is empty — the one allocation on that path, and it does
+not move with the message (`TestAcceptBytesAllocatesOnlyItsDecoder`).
 
 `collectors.go` and `payload.go` are the **static helper layer**: they ship here
 for reuse by the generated layer, are never used by the codec itself, and

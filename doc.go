@@ -64,6 +64,9 @@
 //
 // A visitor may implement the optional extension StringPolicyVisitor, to receive
 // the decode's UTF-8 policy; a visitor that does not decodes exactly as before.
+// Two more, Float32ArrayVisitor and Float64ArrayVisitor, name the slice a float
+// array is stored in, which the decoder then fills in blocks rather than through
+// one callback per element.
 //
 // # Collectors
 //
