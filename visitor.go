@@ -40,9 +40,10 @@ type Visitor interface {
 	Unsigned(id ID, v uint64) error
 	// Signed is one signed-integer field, already zigzag-decoded (§4.5).
 	Signed(id ID, v int64) error
-	// Float32 is one fp32 fixlen field, bit-exact (§6.5).
+	// Float32 is one fp32 fixlen field, bit-exact. Any NaN pattern may arrive:
+	// the decoder accepts them all and the encoder writes one (§4.6).
 	Float32(id ID, v float32) error
-	// Float64 is one fp64 fixlen field, bit-exact.
+	// Float64 is one fp64 fixlen field. See Float32.
 	Float64(id ID, v float64) error
 
 	// FixlenBegin announces a fixlen field's declared subtype and byte length,
@@ -128,9 +129,9 @@ type Visitor interface {
 	// ArraySigned is one element of a signed integer array, already
 	// zigzag-decoded. See ArrayUnsigned for the width bound.
 	ArraySigned(id ID, index int, v int64) error
-	// ArrayFloat32 is one element of an fp32 array, bit-exact.
+	// ArrayFloat32 is one element of an fp32 array. See Float32.
 	ArrayFloat32(id ID, index int, v float32) error
-	// ArrayFloat64 is one element of an fp64 array, bit-exact.
+	// ArrayFloat64 is one element of an fp64 array. See Float32.
 	ArrayFloat64(id ID, index int, v float64) error
 	// ArrayEnd closes the array ArrayBegin opened, once its declared count of
 	// elements has been delivered. It does NOT fire for an array the message

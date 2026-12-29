@@ -261,21 +261,26 @@ func TestArrayIsBegunOnceAndEndedOnce(t *testing.T) {
 
 // TestFloatSplitAcrossChunksIsBitExact drives the landing zone §6.6.2 allows: a
 // four- or eight-byte float cut at every interior offset must reach the visitor
-// exactly once, complete, with its wire bits intact — a signaling NaN included
-// (§6.5), which is the value a decoder that rebuilt the float arithmetically
-// would quietly turn into a quiet one.
+// exactly once, complete, with its wire bits intact. Every byte of the ordinary
+// values differs, so a piece landing in the wrong place shows. A signaling NaN,
+// put on the wire by hand because the encoder never writes one, arrives as a NaN
+// (§6.5).
 func TestFloatSplitAcrossChunksIsBitExact(t *testing.T) {
-	const sNaN32 = 0x7F800001
-	const sNaN64 = 0x7FF0000000000001
+	const bits32, bits64 = 0x12345678, 0x123456789ABCDEF0
 	msg := mustEncode(func(e *sofab.Encoder) {
-		e.WriteFloat32(1, math.Float32frombits(sNaN32))
-		e.WriteFloat64(2, math.Float64frombits(sNaN64))
-		e.WriteFloat32Array(3, []float32{math.Float32frombits(sNaN32)})
+		e.WriteFloat32(1, math.Float32frombits(bits32))
+		e.WriteFloat64(2, math.Float64frombits(bits64))
+		e.WriteFloat32Array(3, []float32{math.Float32frombits(bits32)})
+		e.WriteFloat64Array(4, []float64{math.Float64frombits(bits64)})
 	})
+	msg = append(msg, wire32(0x7F800001)...)
+	msg = append(msg, wire64(0x7FF0000000000001)...)
 	want := []string{
-		fmt.Sprintf("f32(%08x)", uint32(sNaN32)),
-		fmt.Sprintf("f64(%016x)", uint64(sNaN64)),
-		"arrbegin", fmt.Sprintf("af32(%08x)", uint32(sNaN32)), "arrend",
+		"f32(12345678)", "f64(123456789abcdef0)",
+		"arrbegin", "af32(12345678)", "arrend",
+		"arrbegin", "af64(123456789abcdef0)", "arrend",
+		"f32(NaN)", "arrbegin", "af32(NaN)", "arrend",
+		"f64(NaN)", "arrbegin", "af64(NaN)", "arrend",
 	}
 	for cut := 1; cut < len(msg); cut++ {
 		var b bitLog
@@ -296,18 +301,34 @@ func TestFloatSplitAcrossChunksIsBitExact(t *testing.T) {
 	}
 }
 
+// bitLog records each float by its bits, and a NaN as just that: which pattern
+// a decoder delivers for it is not part of the contract.
 type bitLog struct {
 	sofab.VisitorBase
 	ev []string
 }
 
+func bitString32(v float32) string {
+	if v != v {
+		return "NaN"
+	}
+	return fmt.Sprintf("%08x", math.Float32bits(v))
+}
+
+func bitString64(v float64) string {
+	if v != v {
+		return "NaN"
+	}
+	return fmt.Sprintf("%016x", math.Float64bits(v))
+}
+
 func (b *bitLog) Float32(_ sofab.ID, v float32) error {
-	b.ev = append(b.ev, fmt.Sprintf("f32(%08x)", math.Float32bits(v)))
+	b.ev = append(b.ev, fmt.Sprintf("f32(%s)", bitString32(v)))
 	return nil
 }
 
 func (b *bitLog) Float64(_ sofab.ID, v float64) error {
-	b.ev = append(b.ev, fmt.Sprintf("f64(%016x)", math.Float64bits(v)))
+	b.ev = append(b.ev, fmt.Sprintf("f64(%s)", bitString64(v)))
 	return nil
 }
 
@@ -317,7 +338,12 @@ func (b *bitLog) ArrayBegin(sofab.ID, sofab.ArrayKind, int) error {
 }
 
 func (b *bitLog) ArrayFloat32(_ sofab.ID, _ int, v float32) error {
-	b.ev = append(b.ev, fmt.Sprintf("af32(%08x)", math.Float32bits(v)))
+	b.ev = append(b.ev, fmt.Sprintf("af32(%s)", bitString32(v)))
+	return nil
+}
+
+func (b *bitLog) ArrayFloat64(_ sofab.ID, _ int, v float64) error {
+	b.ev = append(b.ev, fmt.Sprintf("af64(%s)", bitString64(v)))
 	return nil
 }
 

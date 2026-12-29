@@ -3,7 +3,6 @@ package sofab
 import (
 	"encoding/binary"
 	"io"
-	"math"
 	"unicode/utf8"
 )
 
@@ -735,7 +734,8 @@ const fixlenWordFloat = 1
 // 10+5+1 rather than 30.
 const maxCountLen = 5
 
-// WriteFloat32 writes a 32-bit float field.
+// WriteFloat32 writes a 32-bit float field. A NaN is written as the canonical
+// NaN 0x7FC00000 (§4.6); every other value keeps its exact bits.
 //
 // The payload goes straight into the window rather than through a stack array
 // and putRaw: the array escaped to the heap (putRaw can hand a payload to the
@@ -744,18 +744,20 @@ const maxCountLen = 5
 func (e *Encoder) WriteFloat32(id ID, f float32) error {
 	if e.writeHeaderRoom(id, TypeFixlen, fixlenWordFloat+4) {
 		e.putVarintFit((4 << 3) | fixFp32)
-		binary.LittleEndian.PutUint32(e.buf[e.n:], math.Float32bits(f))
+		binary.LittleEndian.PutUint32(e.buf[e.n:], canonBits32(f))
 		e.n += 4
 	}
 	return e.err
 }
 
-// WriteFloat64 writes a 64-bit float field. See WriteFloat32 on the direct
-// window write.
+// WriteFloat64 writes a 64-bit float field. A NaN is written as the canonical
+// NaN 0x7FF8000000000000 (§4.6); every other value keeps its exact bits.
+//
+// See WriteFloat32 on the direct window write.
 func (e *Encoder) WriteFloat64(id ID, f float64) error {
 	if e.writeHeaderRoom(id, TypeFixlen, fixlenWordFloat+8) {
 		e.putVarintFit((8 << 3) | fixFp64)
-		binary.LittleEndian.PutUint64(e.buf[e.n:], math.Float64bits(f))
+		binary.LittleEndian.PutUint64(e.buf[e.n:], canonBits64(f))
 		e.n += 8
 	}
 	return e.err
@@ -1166,6 +1168,7 @@ func putZigzagRun[T Signed](e *Encoder, a []T) error {
 // and emits exactly [header][count=0][fixlen_word] — the fixlen_word is always
 // present (even when empty) so the element subtype is never ambiguous (§4.8).
 // An array longer than ARRAY_MAX is refused with ErrArgument and emits nothing.
+// A NaN element is written as the canonical NaN, as in WriteFloat32.
 func (e *Encoder) WriteFloat32Array(id ID, a []float32) error {
 	if overCeiling(len(a)) {
 		return e.RejectArgument()
@@ -1175,22 +1178,50 @@ func (e *Encoder) WriteFloat32Array(id ID, a []float32) error {
 	}
 	e.putVarintFit(uint64(len(a)))
 	e.putVarintFit((4 << 3) | fixFp32)
-	// Same advancing-window shape as the varint runs: carrying the width test
-	// in the loop condition both proves the store in bounds and serves as the
-	// refill test, so no per-element slice is cut from the window.
-	i := 0
-	for i < len(a) {
+	// A long run goes to putFloats32, which copies it whole when it holds no
+	// NaN. A short one steps by four, then by two and by one: a single capacity
+	// test covers each step, which pays for the NaN test. The steps of two and
+	// one return as soon as the array is done, because arrays of a few elements
+	// are the common case.
+	for len(a) > 0 {
 		if !e.room(4) {
 			return e.err
 		}
-		buf := e.buf
-		w := buf[e.n:]
-		for i < len(a) && len(w) >= 4 {
-			binary.LittleEndian.PutUint32(w, math.Float32bits(a[i]))
-			w = w[4:]
-			i++
+		w := e.buf[e.n:]
+		if len(a) >= scanMin && len(w) >= 4*scanMin {
+			k := putFloats32(w, a)
+			e.n += 4 * k
+			a = a[k:]
+			continue
 		}
-		e.n = len(buf) - len(w)
+		for len(a) >= 4 && len(w) >= 16 {
+			binary.LittleEndian.PutUint32(w, canonBits32(a[0]))
+			binary.LittleEndian.PutUint32(w[4:], canonBits32(a[1]))
+			binary.LittleEndian.PutUint32(w[8:], canonBits32(a[2]))
+			binary.LittleEndian.PutUint32(w[12:], canonBits32(a[3]))
+			w = w[16:]
+			a = a[4:]
+		}
+		if len(a) >= 2 && len(w) >= 8 {
+			binary.LittleEndian.PutUint32(w, canonBits32(a[0]))
+			binary.LittleEndian.PutUint32(w[4:], canonBits32(a[1]))
+			if len(a) == 2 {
+				e.n = len(e.buf) - len(w) + 8
+				return nil
+			}
+			w = w[8:]
+			a = a[2:]
+		}
+		if len(a) >= 1 && len(w) >= 4 {
+			binary.LittleEndian.PutUint32(w, canonBits32(a[0]))
+			e.n = len(e.buf) - len(w) + 4
+			if len(a) == 1 {
+				return nil
+			}
+			a = a[1:]
+			continue
+		}
+		e.n = len(e.buf) - len(w)
 	}
 	return e.err
 }
@@ -1199,6 +1230,7 @@ func (e *Encoder) WriteFloat32Array(id ID, a []float32) error {
 // and emits exactly [header][count=0][fixlen_word] — the fixlen_word is always
 // present (even when empty) so the element subtype is never ambiguous (§4.8).
 // An array longer than ARRAY_MAX is refused with ErrArgument and emits nothing.
+// A NaN element is written as the canonical NaN, as in WriteFloat64.
 func (e *Encoder) WriteFloat64Array(id ID, a []float64) error {
 	if overCeiling(len(a)) {
 		return e.RejectArgument()
@@ -1208,22 +1240,46 @@ func (e *Encoder) WriteFloat64Array(id ID, a []float64) error {
 	}
 	e.putVarintFit(uint64(len(a)))
 	e.putVarintFit((8 << 3) | fixFp64)
-	// Same advancing-window shape as the varint runs: carrying the width test
-	// in the loop condition both proves the store in bounds and serves as the
-	// refill test, so no per-element slice is cut from the window.
-	i := 0
-	for i < len(a) {
+	// The same shape as WriteFloat32Array.
+	for len(a) > 0 {
 		if !e.room(8) {
 			return e.err
 		}
-		buf := e.buf
-		w := buf[e.n:]
-		for i < len(a) && len(w) >= 8 {
-			binary.LittleEndian.PutUint64(w, math.Float64bits(a[i]))
-			w = w[8:]
-			i++
+		w := e.buf[e.n:]
+		if len(a) >= scanMin && len(w) >= 8*scanMin {
+			k := putFloats64(w, a)
+			e.n += 8 * k
+			a = a[k:]
+			continue
 		}
-		e.n = len(buf) - len(w)
+		for len(a) >= 4 && len(w) >= 32 {
+			binary.LittleEndian.PutUint64(w, canonBits64(a[0]))
+			binary.LittleEndian.PutUint64(w[8:], canonBits64(a[1]))
+			binary.LittleEndian.PutUint64(w[16:], canonBits64(a[2]))
+			binary.LittleEndian.PutUint64(w[24:], canonBits64(a[3]))
+			w = w[32:]
+			a = a[4:]
+		}
+		if len(a) >= 2 && len(w) >= 16 {
+			binary.LittleEndian.PutUint64(w, canonBits64(a[0]))
+			binary.LittleEndian.PutUint64(w[8:], canonBits64(a[1]))
+			if len(a) == 2 {
+				e.n = len(e.buf) - len(w) + 16
+				return nil
+			}
+			w = w[16:]
+			a = a[2:]
+		}
+		if len(a) >= 1 && len(w) >= 8 {
+			binary.LittleEndian.PutUint64(w, canonBits64(a[0]))
+			e.n = len(e.buf) - len(w) + 8
+			if len(a) == 1 {
+				return nil
+			}
+			a = a[1:]
+			continue
+		}
+		e.n = len(e.buf) - len(w)
 	}
 	return e.err
 }
