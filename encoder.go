@@ -1178,8 +1178,8 @@ func (e *Encoder) WriteFloat32Array(id ID, a []float32) error {
 	}
 	e.putVarintFit(uint64(len(a)))
 	e.putVarintFit((4 << 3) | fixFp32)
-	// A long run goes to putFloats32, which copies it whole when it holds no
-	// NaN. A short one steps by four, then by two and by one: a single capacity
+	// A long run goes to putFloats32, which copies every block without a NaN
+	// whole. A short one steps by four, then by two and by one: a single capacity
 	// test covers each step, which pays for the NaN test. The steps of two and
 	// one return as soon as the array is done, because arrays of a few elements
 	// are the common case.

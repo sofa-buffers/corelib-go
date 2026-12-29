@@ -10,7 +10,8 @@ import (
 //
 // Every fp32 and fp64 payload the encoder writes passes through this file. A
 // float keeps its exact bits, except that every NaN, whatever its sign, kind or
-// payload, becomes the canonical NaN. The bits are tested as an integer.
+// payload, becomes the canonical NaN. A single float is tested by its bits, a long
+// array block by block by adding its elements up.
 
 const (
 	canonNaN32 = 0x7FC00000
@@ -38,105 +39,86 @@ func canonBits64(f float64) uint64 {
 }
 
 const (
-	// scanMin is the shortest run, in elements, that is scanned and copied:
-	// below it the scan and the copy call cost more than they save.
+	// scanMin is the shortest run, in elements, that is tested and copied as a
+	// block: below it the test and the copy call cost more than they save.
 	scanMin = 16
-	// scanMax is the longest run, in bytes, scanned before it is copied. It
-	// keeps the run in the first-level cache between the two passes, and it is
-	// all that one NaN sends to the slower path.
-	scanMax = 4096
+	// scanBlock is the longest such run, in elements. A longer array is written
+	// block by block, so one NaN sends only its own block to the slower path.
+	scanBlock = 128
 )
 
 // hostLittleEndian reports whether a float slice in memory already has the
 // little-endian byte order of the wire and may be copied as a block.
 var hostLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
 
-// putFloats32 writes one run of a to w and returns its length in elements: as
-// much as both hold, up to scanMax, in whole steps of eight. A run without a NaN
-// is copied as a block; one with a NaN is written element by element. Both
-// arguments must have room for scanMin elements, so the run is never empty.
+// putFloats32 writes the front of a to w and returns its length in elements: as
+// much as both hold, in whole steps of eight. A block without a NaN is copied
+// whole; one that may hold a NaN is written element by element. Both arguments
+// must have room for eight elements, so at least one step is written.
 //
 //go:noinline
 func putFloats32(w []byte, a []float32) int {
-	k := min(len(a), len(w)/4, scanMax/4) &^ 7
-	a = a[:k]
-	src := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(a))), 4*k)
-	if hostLittleEndian && !holdsNaN32(src) {
-		copy(w, src)
-		return k
+	n := min(len(a), len(w)/4) &^ 7
+	for a = a[:n]; len(a) > 0; {
+		b := a[:min(len(a), scanBlock)]
+		if hostLittleEndian && !mayHoldNaN(b) {
+			copy(w, unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(b))), 4*len(b)))
+		} else {
+			o := w
+			for q := b; len(q) >= 4 && len(o) >= 16; q, o = q[4:], o[16:] {
+				binary.LittleEndian.PutUint32(o, canonBits32(q[0]))
+				binary.LittleEndian.PutUint32(o[4:], canonBits32(q[1]))
+				binary.LittleEndian.PutUint32(o[8:], canonBits32(q[2]))
+				binary.LittleEndian.PutUint32(o[12:], canonBits32(q[3]))
+			}
+		}
+		w = w[4*len(b):]
+		a = a[len(b):]
 	}
-	for len(a) >= 4 && len(w) >= 16 {
-		binary.LittleEndian.PutUint32(w, canonBits32(a[0]))
-		binary.LittleEndian.PutUint32(w[4:], canonBits32(a[1]))
-		binary.LittleEndian.PutUint32(w[8:], canonBits32(a[2]))
-		binary.LittleEndian.PutUint32(w[12:], canonBits32(a[3]))
-		w = w[16:]
-		a = a[4:]
-	}
-	return k
+	return n
 }
 
-// putFloats64 is putFloats32 for float64 elements, in whole steps of four.
+// putFloats64 is putFloats32 for float64 elements.
 //
 //go:noinline
 func putFloats64(w []byte, a []float64) int {
-	k := min(len(a), len(w)/8, scanMax/8) &^ 3
-	a = a[:k]
-	src := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(a))), 8*k)
-	if hostLittleEndian && !holdsNaN64(src) {
-		copy(w, src)
-		return k
+	n := min(len(a), len(w)/8) &^ 7
+	for a = a[:n]; len(a) > 0; {
+		b := a[:min(len(a), scanBlock)]
+		if hostLittleEndian && !mayHoldNaN(b) {
+			copy(w, unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(b))), 8*len(b)))
+		} else {
+			o := w
+			for q := b; len(q) >= 4 && len(o) >= 32; q, o = q[4:], o[32:] {
+				binary.LittleEndian.PutUint64(o, canonBits64(q[0]))
+				binary.LittleEndian.PutUint64(o[8:], canonBits64(q[1]))
+				binary.LittleEndian.PutUint64(o[16:], canonBits64(q[2]))
+				binary.LittleEndian.PutUint64(o[24:], canonBits64(q[3]))
+			}
+		}
+		w = w[8*len(b):]
+		a = a[len(b):]
 	}
-	for len(a) >= 4 && len(w) >= 32 {
-		binary.LittleEndian.PutUint64(w, canonBits64(a[0]))
-		binary.LittleEndian.PutUint64(w[8:], canonBits64(a[1]))
-		binary.LittleEndian.PutUint64(w[16:], canonBits64(a[2]))
-		binary.LittleEndian.PutUint64(w[24:], canonBits64(a[3]))
-		w = w[32:]
-		a = a[4:]
-	}
-	return k
+	return n
 }
 
-// holdsNaN32 reports whether b, the memory of a []float32 whose length is a
-// multiple of eight, holds a NaN.
-//
-// It tests two elements per word: with the sign cleared, adding 0x007FFFFF
-// carries into the sign bit exactly when the element is above infinity, and
-// never beyond it into the next element. There is no early exit, because a NaN
-// is the rare case.
-func holdsNaN32(b []byte) bool {
-	const (
-		abs  = 0x7FFFFFFF7FFFFFFF
-		bias = 0x007FFFFF007FFFFF
-		sign = 0x8000000080000000
-	)
-	var acc uint64
-	for len(b) >= 32 {
-		acc |= (binary.NativeEndian.Uint64(b)&abs + bias) |
-			(binary.NativeEndian.Uint64(b[8:])&abs + bias) |
-			(binary.NativeEndian.Uint64(b[16:])&abs + bias) |
-			(binary.NativeEndian.Uint64(b[24:])&abs + bias)
-		b = b[32:]
+// mayHoldNaN reports false only when a, whose length is a multiple of eight,
+// holds no NaN. It adds the elements up, one addition each: a sum that meets a
+// NaN stays one. +Inf and -Inf in one block also add up to a NaN, so true is not
+// a proof; the caller then looks at each element. The four sums run in parallel.
+func mayHoldNaN[E float32 | float64](a []E) bool {
+	var s0, s1, s2, s3 E
+	for len(a) >= 8 {
+		s0 += a[0]
+		s1 += a[1]
+		s2 += a[2]
+		s3 += a[3]
+		s0 += a[4]
+		s1 += a[5]
+		s2 += a[6]
+		s3 += a[7]
+		a = a[8:]
 	}
-	return acc&sign != 0
-}
-
-// holdsNaN64 is holdsNaN32 for a []float64 whose length is a multiple of four,
-// one element per word.
-func holdsNaN64(b []byte) bool {
-	const (
-		abs  = 0x7FFFFFFFFFFFFFFF
-		bias = 0x000FFFFFFFFFFFFF
-		sign = 0x8000000000000000
-	)
-	var acc uint64
-	for len(b) >= 32 {
-		acc |= (binary.NativeEndian.Uint64(b)&abs + bias) |
-			(binary.NativeEndian.Uint64(b[8:])&abs + bias) |
-			(binary.NativeEndian.Uint64(b[16:])&abs + bias) |
-			(binary.NativeEndian.Uint64(b[24:])&abs + bias)
-		b = b[32:]
-	}
-	return acc&sign != 0
+	s0 += s1 + s2 + s3
+	return s0 != s0
 }

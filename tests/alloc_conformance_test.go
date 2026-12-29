@@ -216,8 +216,8 @@ func TestDecodeAllocatesNothingAfterConstruction(t *testing.T) {
 }
 
 // TestAcceptBytesAllocatesOnlyItsDecoder pins the one-shot path's single
-// allocation and says what it is: AcceptBytes CONSTRUCTS a decoder, which §6.6
-// permits ("constructing the encoder or decoder ... MAY allocate"), and then
+// allocation and says what it is: AcceptBytes CONSTRUCTS a decoder when its pool
+// is empty, which §6.6 permits ("constructing the encoder or decoder ... MAY allocate"), and then
 // allocates nothing at all for the message. The count therefore does not move
 // with the message, which is the property the prohibition exists for — a sender
 // cannot drive a receiver's memory.

@@ -1,6 +1,10 @@
 package sofab
 
-import "unsafe"
+import (
+	"encoding/binary"
+	"math"
+	"unsafe"
+)
 
 // Bit-exact equality of float arrays (generator#636).
 //
@@ -71,4 +75,42 @@ func bitsDiffer[E float32 | float64](p, q *E) bool {
 		return *(*uint32)(unsafe.Pointer(p)) != *(*uint32)(unsafe.Pointer(q))
 	}
 	return *(*uint64)(unsafe.Pointer(p)) != *(*uint64)(unsafe.Pointer(q))
+}
+
+// appendFloats32 appends the little-endian fp32 elements src consists of to dst,
+// as one block copy where the host has that byte order. The bits are kept, those
+// of a NaN included.
+func appendFloats32(dst []float32, src []byte) []float32 {
+	n, k := len(dst), len(src)/4
+	if cap(dst)-n >= k {
+		dst = dst[:n+k]
+	} else {
+		dst = append(dst, make([]float32, k)...)
+	}
+	if hostLittleEndian {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(dst[n:]))), 4*k), src)
+		return dst
+	}
+	for i := range dst[n:] {
+		dst[n+i] = math.Float32frombits(binary.LittleEndian.Uint32(src[4*i:]))
+	}
+	return dst
+}
+
+// appendFloats64 is appendFloats32 for fp64 elements.
+func appendFloats64(dst []float64, src []byte) []float64 {
+	n, k := len(dst), len(src)/8
+	if cap(dst)-n >= k {
+		dst = dst[:n+k]
+	} else {
+		dst = append(dst, make([]float64, k)...)
+	}
+	if hostLittleEndian {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(dst[n:]))), 8*k), src)
+		return dst
+	}
+	for i := range dst[n:] {
+		dst[n+i] = math.Float64frombits(binary.LittleEndian.Uint64(src[8*i:]))
+	}
+	return dst
 }

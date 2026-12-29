@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"sync"
 )
 
 // The decoder: one resumable push state machine, and nothing else.
@@ -123,6 +124,12 @@ type Decoder struct {
 	fp  [8]byte
 	nfp int
 
+	// Where the visitor asked for the floats of the current array to be stored
+	// (Float32ArrayVisitor, Float64ArrayVisitor), or nil when they go through
+	// its per-element callbacks. Never set outside a float array.
+	dst32 *[]float32
+	dst64 *[]float64
+
 	// The parse stack. Go takes the child-handler shape of §6.0, so the visitor
 	// of every open scope has to be remembered until that scope closes — one
 	// slot per open sequence, MAX_DEPTH of them, sized here and never grown.
@@ -168,6 +175,7 @@ func (d *Decoder) init(v Visitor, lim limits) {
 	d.depth = 0
 	d.stack[0] = v
 	d.spDone[0] = false
+	d.dst32, d.dst64 = nil, nil
 	d.skipFrom = -1
 	d.top = v
 }
@@ -264,13 +272,13 @@ func (d *Decoder) FeedFrom(r io.Reader, scratch []byte) (Outcome, error) {
 // inside a field or inside an open sequence), and the INVALID reason otherwise.
 // An empty buffer is the valid empty message: nil, with no callback at all.
 //
-// A caller decoding many messages should build one Decoder and Reset it instead:
-// AcceptBytes constructs a decoder per call, which is the only allocation on
-// either path.
+// The decoder comes from a pool, so a call allocates one only when the pool is
+// empty. That is the only allocation on this path.
 func AcceptBytes(buf []byte, v Visitor, opts ...Option) error {
-	var d Decoder
+	d := decoders.Get().(*Decoder)
 	d.init(v, newLimits(opts))
 	out, err := d.Feed(buf)
+	d.release()
 	switch out {
 	case Complete:
 		return nil
@@ -278,6 +286,22 @@ func AcceptBytes(buf []byte, v Visitor, opts ...Option) error {
 		return ErrIncomplete
 	}
 	return err
+}
+
+// decoders holds the decoders AcceptBytes runs on. A Decoder is over 4 KB, most
+// of it the parse stack, and clearing that costs more than decoding a small
+// message; init needs none of it cleared.
+var decoders = sync.Pool{New: func() any { return new(Decoder) }}
+
+// release drops every reference to the caller's objects and puts d back.
+func (d *Decoder) release() {
+	d.stack[0] = nil
+	if d.depth > 0 { // the bytes ended or failed inside a sequence
+		clear(d.stack[1 : d.depth+1])
+	}
+	d.top, d.err = nil, nil
+	d.dst32, d.dst64 = nil, nil
+	decoders.Put(d)
 }
 
 // fail latches the terminal verdict and returns it. INVALID is terminal (§5.2.3)
@@ -365,6 +389,8 @@ func (d *Decoder) run(in []byte) error {
 			if i < len(in) && in[i] < 0x80 && d.nb == 0 {
 				h = uint64(in[i]) // single-byte fast path, inline
 				i++
+			} else if i == len(in) {
+				return nil // every chunk that ends on a field boundary ends here
 			} else {
 				var ok bool
 				if h, i, ok = d.readVarintSlow(in, i); !ok {
@@ -436,17 +462,45 @@ func (d *Decoder) run(in []byte) error {
 			}
 
 		case stFixFp:
-			var v uint64
-			np, ok := d.fpStep(in, i, &v)
-			i = np
-			if !ok {
-				return nil
-			}
-			d.st = stHeader
-			if cur := d.cur(); cur != nil {
-				if err := d.deliverFloat(cur, v); err != nil {
-					return d.fail(err)
+			// The wire bits are moved into the float without arithmetic; any NaN
+			// pattern is accepted and arrives as a NaN (§4.6).
+			var err error
+			cur := d.cur()
+			if d.width == 4 {
+				var v uint32
+				if d.nfp == 0 && len(in)-i >= 4 {
+					v = binary.LittleEndian.Uint32(in[i:]) // whole in this chunk, inline
+					i += 4
+				} else {
+					var bits uint64
+					var ok bool
+					if i, ok = d.fpStep(in, i, &bits); !ok {
+						return nil
+					}
+					v = uint32(bits)
 				}
+				d.st = stHeader
+				if cur != nil {
+					err = cur.Float32(d.id, math.Float32frombits(v))
+				}
+			} else {
+				var v uint64
+				if d.nfp == 0 && len(in)-i >= 8 {
+					v = binary.LittleEndian.Uint64(in[i:])
+					i += 8
+				} else {
+					var ok bool
+					if i, ok = d.fpStep(in, i, &v); !ok {
+						return nil
+					}
+				}
+				d.st = stHeader
+				if cur != nil {
+					err = cur.Float64(d.id, math.Float64frombits(v))
+				}
+			}
+			if err != nil {
+				return d.fail(err)
 			}
 
 		case stFixBytes:
@@ -585,6 +639,12 @@ func (d *Decoder) arrayElements(in []byte, i int) (int, error) {
 // caller's chunk until the last few bytes of it.
 func (d *Decoder) arrayFloats(in []byte, i int) (int, error) {
 	cur := d.cur()
+	if d.dst32 != nil || d.dst64 != nil {
+		if i = d.storeFloats(in, i); d.remain > 0 {
+			return i, nil
+		}
+		d.dst32, d.dst64 = nil, nil
+	}
 	if cur == nil && d.nfp == 0 {
 		avail := uint64(len(in)-i) / uint64(d.width)
 		if avail > d.remain {
@@ -617,6 +677,39 @@ func (d *Decoder) arrayFloats(in []byte, i int) (int, error) {
 		}
 	}
 	return i, nil
+}
+
+// storeFloats is arrayFloats for an array whose visitor named a destination: all
+// whole elements at hand are appended to it as one block. It consumes in[i:] up
+// to the end of the array, and d.remain is 0 exactly when the array is complete.
+func (d *Decoder) storeFloats(in []byte, i int) int {
+	var bits uint64
+	if d.nfp > 0 { // the element the previous chunk began
+		np, ok := d.fpStep(in, i, &bits)
+		if i = np; !ok {
+			return i
+		}
+		d.remain--
+		if d.dst32 != nil {
+			*d.dst32 = append(*d.dst32, math.Float32frombits(uint32(bits)))
+		} else {
+			*d.dst64 = append(*d.dst64, math.Float64frombits(bits))
+		}
+	}
+	n := min(uint64(len(in)-i)/uint64(d.width), d.remain)
+	end := i + int(n)*d.width
+	if n > 0 {
+		if d.dst32 != nil {
+			*d.dst32 = appendFloats32(*d.dst32, in[i:end])
+		} else {
+			*d.dst64 = appendFloats64(*d.dst64, in[i:end])
+		}
+		d.remain -= n
+	}
+	if d.remain > 0 { // fewer bytes left than one element: keep them
+		end, _ = d.fpStep(in, end, &bits)
+	}
+	return end
 }
 
 // header routes a decoded field header to the state that reads its value.
@@ -777,17 +870,7 @@ func (d *Decoder) deliverPiece(cur Visitor, off int, piece []byte) error {
 	return cur.Bytes(d.id, int(d.total), off, piece)
 }
 
-// deliverFloat hands over a completed fp32/fp64 scalar. The wire bits are
-// moved into the float without arithmetic; any NaN pattern is accepted and
-// arrives as a NaN (§4.6).
-func (d *Decoder) deliverFloat(cur Visitor, bits uint64) error {
-	if d.width == 4 {
-		return cur.Float32(d.id, math.Float32frombits(uint32(bits)))
-	}
-	return cur.Float64(d.id, math.Float64frombits(bits))
-}
-
-// deliverArrayFloat is deliverFloat for one element of a fixlen array.
+// deliverArrayFloat hands over one element of a fixlen array.
 func (d *Decoder) deliverArrayFloat(cur Visitor, idx int, bits uint64) error {
 	if d.width == 4 {
 		return cur.ArrayFloat32(d.id, idx, math.Float32frombits(uint32(bits)))
@@ -895,5 +978,20 @@ func (d *Decoder) fixlenArrayWord(w uint64) error {
 	}
 	d.nfp = 0
 	d.st = stArrFp
-	return d.announceArray()
+	if err := d.announceArray(); err != nil || d.remain == 0 {
+		return err
+	}
+	// Asked for only now: ArrayBegin has checked the count and opened the
+	// destination.
+	switch cur := d.cur(); d.kind {
+	case ArrayFp32:
+		if v, ok := cur.(Float32ArrayVisitor); ok {
+			d.dst32 = v.ArrayFloat32Dest(d.id)
+		}
+	default:
+		if v, ok := cur.(Float64ArrayVisitor); ok {
+			d.dst64 = v.ArrayFloat64Dest(d.id)
+		}
+	}
+	return nil
 }
