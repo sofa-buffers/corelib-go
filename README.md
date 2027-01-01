@@ -15,16 +15,16 @@
 
 [GitHub repository](https://github.com/sofa-buffers/corelib-go)
 
-A **streaming**, **dependency-free** Go implementation of the SofaBuffers
-(*Sofab*) serialization format — a compact, TLV-like binary format. Both sides
-work in arbitrarily small chunks, so a message may be larger than RAM. This is
-the runtime core; the usual caller is code `sofabgen` generates from a schema,
-the way protobuf-go's generated code calls its runtime.
+A **streaming**, **dependency-free** Go implementation of the SofaBuffers (*Sofab*)
+serialization format. Messages of any size are written and read through small buffers, and
+the bytes are identical to every other SofaBuffers library.
+
+It is the runtime for the code that [`sofabgen`](https://github.com/sofa-buffers/generator) generates from a schema.
+The wire format is specified in the [SofaBuffers documentation](https://github.com/sofa-buffers/documentation).
 
 ### Requirements
 
-Go **1.21+** (CI builds on `1.21` and current stable). The module path is
-`github.com/sofa-buffers/corelib-go`; the imported package is `sofab`.
+Go **1.21+**; CI builds on 1.21 and the current stable release.
 
 ```bash
 go get github.com/sofa-buffers/corelib-go
@@ -36,27 +36,22 @@ import sofab "github.com/sofa-buffers/corelib-go"
 
 ### Dependencies
 
-**None** — standard library only (`bufio`, `encoding/binary`, `errors`, `io`,
-`math`, `unicode/utf8`). No third-party modules, no `cgo`.
+**None**: the standard library only, no `cgo`.
 
 ### Feature flags
 
-Go always ships the full wire format; there are no build-time toggles for wire
-features. One policy is configurable, and it changes no byte on the wire.
+The full wire format is always included. Only the UTF-8 check can be switched off:
 
 | Option | Default | Effect |
 |--------|---------|--------|
-| `WithStrictUTF8(bool)` (`SOFAB_STRICT_UTF8`) | on | Reject an invalid-UTF-8 `string`: `ErrArgument` on encode, `ErrInvalidMsg` where one is read on decode. Off stores and writes the bytes verbatim — never lossy, never replaced. |
-| `-tags sofab_no_strict_utf8` | check compiled in | Footprint build: compiles the validator out everywhere — `Encoder.WriteString` and `UTF8Valid` alike — and wins over `WithStrictUTF8`. CI builds and tests this leg; the default build is the one tested against the shared vectors. |
+| `WithStrictUTF8(bool)` | on | Checks every `string`: `ErrArgument` on encode, `ErrInvalidMsg` on decode. Pass it to `NewEncoder`, `NewDecoder` or `AcceptBytes`. |
+| `-tags sofab_no_strict_utf8` | not set | Compiles the check out and wins over `WithStrictUTF8`. |
 
-Pass the options to `NewEncoder`, `NewDecoder` or `AcceptBytes`.
+With the check off, the library is **not strict**: it reads and writes strings that other
+SofaBuffers libraries reject.
 
-**A string is checked at the destination.** The decoder passes the wire bytes to
-`Visitor.String` verbatim, and never builds a `string` of its own, because it
-cannot tell a field the visitor binds from one it ignores — and a field that is
-only skipped must never be validated.
-Embed `sofab.StringCheck` to receive this
-decode's policy, so flipping the option never means regenerating code:
+On decode, the check is made where the string is stored. Embed `sofab.StringCheck` in the
+visitor to get the option's setting:
 
 ```go
 type Msg struct {
@@ -82,35 +77,25 @@ func (m *Msg) String(id sofab.ID, total, offset int, chunk []byte) error {
 }
 ```
 
-The zero value is strict, so a destination that is handed no policy validates
-anyway. The package-level `UTF8Valid(b []byte) bool` is the always-strict form.
-Framing — the fixlen word, reserved subtypes, `ARRAY_MAX`, `MaxDepth`, varint
-overflow — is checked on every field regardless; only the content check moves.
+The package-level `UTF8Valid` always checks, whatever the option says.
 
 ## Why this design
 
 | Goal | How |
 |------|-----|
-| Streaming **out** | `Encoder` writes into an output buffer drained as it fills. The buffer is the caller's (`NewEncoderBuffer` / `NewEncoderSink`, with a start offset for a framing header); `NewEncoder` over an `io.Writer` sizes a fixed scratch window for you, once, at construction. |
-| Streaming **in** | `Decoder.Feed` takes bytes in chunks of any size — one byte included — and returns `Complete` / `Incomplete` / `Invalid` for everything consumed so far. A header, a varint, a payload or an array may be split across any number of calls; the machine suspends and resumes at any byte boundary, and there is no finish step. |
-| One decode surface | The visitor, and nothing else — no pull parser, no iterator, no cursor — and behind it ONE implementation: `Feed`. `AcceptBytes` is a single `Feed` of a whole buffer and `Decoder.FeedFrom` is a read loop over your own scratch buffer. One surface is one place to be correct. |
-| Nothing the decoder hands you is storage | A payload arrives in pieces (`FixlenBegin`, then `String`/`Bytes` with the total, this piece's offset and the piece); an array arrives as `ArrayBegin`, one callback per element, `ArrayEnd`; a float array may instead be appended straight to a slice the visitor names. The decoder therefore sizes nothing from the wire and **allocates nothing at all after construction**. |
-| No dependencies | Standard library only, no `cgo`. |
-| Sticky errors | The encoder records the first failure and turns later writes into no-ops, so generated code can issue a run of writes and check once at `Flush`. |
-| Generics for arrays | `WriteUnsignedArray[T]` / `WriteSignedArray[T]` accept any `~uint8..~uint64` / `~int8..~int64`; float arrays have dedicated methods. |
-| One encoding for NaN | Floats keep their exact bits on the wire, `-0` and subnormals included, except that every NaN is written as the canonical one: `0x7FC00000` (fp32) or `0x7FF8000000000000` (fp64). The decoder accepts any NaN pattern. |
-| Forward/backward compatible | A field the visitor binds nothing to is walked, not built: old readers tolerate new fields, new readers tolerate missing ones. Returning `nil` from `BeginSequence` declines a whole sub-tree. |
-| Canonical sequence framing | `WriteSequenceBeginLazy` holds a sequence header back until the sequence gets content, so an all-default sequence **field** is omitted rather than framed empty — in one forward pass, without buffering. A wrapper-array **element** keeps its frame even when all-default, since element presence carries the array's length; it closes with `WriteSequenceEndKeep`. |
+| Streaming **out** | `Encoder` writes into an output buffer that is drained as it fills. |
+| Streaming **in** | `Decoder.Feed` takes chunks of any size; a message may split at any byte. |
+| No unnecessary copies | Fields are written straight into the output buffer; string and blob payloads are passed on as a range of the input chunk. |
+| No allocation on the hot path | Encoder and decoder allocate in their constructors only. |
+| Small footprint | Standard library only, no `cgo`. |
+| Type safety | One `Visitor` method per field kind; generic array writers accept every integer width. |
+| Errors checked once | The encoder keeps its first error and ignores later writes; check it at `Flush`. |
+| Canonical output in one pass | `WriteSequenceBeginLazy` holds a sequence header back until the sequence has content. |
+| Cross-language compatibility | The shared conformance vectors run in the test suite. |
 
 ## Usage
 
-The four cases below — encode a message that fits one buffer, encode one that
-does not, decode a whole message, decode one arriving in chunks — mirror what
-generated code does (see [Code generator](#code-generator)).
-
 ### Serialize
-
-Write fields into an `Encoder` and `Flush` to push the tail:
 
 ```go
 var buf bytes.Buffer
@@ -122,27 +107,19 @@ if err := e.Flush(); err != nil { /* ... */ }
 msg := buf.Bytes()
 ```
 
-A write that could not produce a valid field writes **nothing** and reports
-`ErrArgument`. The error is sticky, so generated code still checks once at
-`Flush`. These are properties of the wire format and hold for every build:
+`Flush` returns the first error of all writes. A write that fails writes nothing:
 
-| Refused | |
+| Error | Cause |
 |---|---|
-| an `id` past `IDMax` | `ID_MAX` binds every field header |
-| a `string`/blob past `FIXLEN_MAX`, or an array past `ARRAY_MAX` (both 2³¹−1) | representable in Go, not on the wire |
-| opening a sequence past `MaxDepth` (255) | a message nesting deeper is invalid |
-| closing a sequence when none is open | a bare `0x07` is an unbalanced end marker |
-| a non-UTF-8 `string`, unless the check is off | see [Feature flags](#feature-flags) |
+| `ErrArgument` | id, length, count or nesting above the format's limits, a closer without an open sequence, or invalid UTF-8 |
+| `ErrBufferFull` | the message does not fit a buffer without a sink |
 
-A bound only the schema declares -- a `maxlen` on a string or blob, a `count` on
-an array -- is not the encoder's to know. Generated code compares the value with
-it and refuses an over-bound one with `e.RejectArgument()`, which records the
-same sticky `ErrArgument`: the encode stops there and `Flush` reports it.
+`e.RejectArgument()` records `ErrArgument` for a limit that only the caller knows, such as
+the schema's `maxlen`.
 
 ### Serialize stream
 
-`NewEncoder` takes any `io.Writer` — socket, pipe, file, `gzip.Writer` — and
-flushes an internal window as it fills:
+`NewEncoder` takes any `io.Writer` and writes to it whenever its internal window is full:
 
 ```go
 conn, _ := net.Dial("tcp", "collector:9000")
@@ -155,9 +132,7 @@ e.Flush() // push the tail, and surface a late write error
 
 #### Serialize into a buffer you own
 
-Two constructors take the caller's buffer instead, both with a start offset that
-reserves room at the front — enough to encode straight into a packet behind its
-framing header, with no second buffer and no copy:
+Both constructors take a start offset that reserves room for a header:
 
 ```go
 // (a) no sink: the buffer holds the message, or the encode reports ErrBufferFull.
@@ -175,9 +150,8 @@ e, _ = sofab.NewEncoderSink(scratch, 0, func(_ *sofab.Encoder, b []byte) error {
 })
 ```
 
-A sink may instead **take** the buffer it is handed, provided it installs a
-replacement with `SetBuffer` before returning. Returning without one means it
-copied, and the encoder writes on into the same buffer at offset 0:
+A sink may also *take* the buffer. It then installs a replacement with `SetBuffer` before it
+returns:
 
 ```go
 e, _ := sofab.NewEncoderSink(pool.Get(), 4, func(enc *sofab.Encoder, b []byte) error {
@@ -186,12 +160,20 @@ e, _ := sofab.NewEncoderSink(pool.Get(), 4, func(enc *sofab.Encoder, b []byte) e
 })
 ```
 
+#### Nested sequences
+
+Open a nested message with `WriteSequenceBeginLazy`. The closer depends on the position in
+the schema, not on the value:
+
+| Position | Closer | A sequence without content |
+|---|---|---|
+| struct / union field, array field | `WriteSequenceEnd` | is not written |
+| struct, union or array **inside** an array | `WriteSequenceEndKeep` | is written as an empty frame |
+
 ### Deserialize
 
-**The visitor is the only decode surface.** You implement `sofab.Visitor` on the
-type the fields land in, and the decoder drives — writing each value straight
-into a member you own. There is no pull parser, no iterator and no cursor: one
-surface means every rule in the format is implemented once.
+Implement `sofab.Visitor` on the type the fields land in. Embed `sofab.VisitorBase` for
+no-op defaults; a field without a matching case is skipped.
 
 ```go
 type Point struct {
@@ -215,45 +197,17 @@ if err := sofab.AcceptBytes(msg, m); err != nil {
 }
 ```
 
-**Aggregates arrive in pieces**, because a callback carrying a whole value would
-oblige the decoder to build it from a size the sender chose:
-
 | Field | Callbacks, in order |
 |---|---|
-| `string` / `blob` | `FixlenBegin(id, subtype, total)`, then one or more `String`/`Bytes(id, total, offset, chunk)` — one call when the payload arrives whole, as many as it took to feed when it does not. An empty payload is one call with `total == 0`. |
-| any array | `ArrayBegin(id, kind, count)`, then `ArrayUnsigned` / `ArraySigned` / `ArrayFloat32` / `ArrayFloat64` per element, then `ArrayEnd(id)`. An empty array is `ArrayBegin` straight to `ArrayEnd`; a truncated one never reaches `ArrayEnd`. |
-| a float array, stored in blocks | As above, but a visitor that implements `Float32ArrayVisitor` / `Float64ArrayVisitor` is asked once, after `ArrayBegin`, for the slice to append to. The decoder then copies the elements into it in blocks and makes no call per element, which is many times faster. The slice's length is always the number of elements that arrived. |
+| integer, float | one call with the value |
+| `string` / `blob` | `FixlenBegin(id, subtype, total)`, then `String` / `Bytes(id, total, offset, chunk)` once per piece |
+| array | `ArrayBegin(id, kind, count)`, one call per element, `ArrayEnd(id)` |
+| float array, in blocks | with `Float32ArrayVisitor` / `Float64ArrayVisitor`: asked once for a slice, which the decoder then appends to; much faster than one call per element |
+| nested message | `BeginSequence(id)`, its fields, `EndSequence` |
 
-`sofab.PayloadAcc` assembles a payload out of its pieces if you want it whole.
-`FixlenBegin` and `ArrayBegin` fire **before any payload byte or element**, which
-is where a schema `maxlen:`/`count:` belongs: a message that breaches one and is
-then truncated must still be `ErrInvalidMsg`.
-
-The decoder owns the stream's nesting state, so nothing in your callbacks does
-depth bookkeeping: it refuses a sequence nesting past `MaxDepth` (255) and an end
-marker that closes nothing, both `ErrInvalidMsg`. A sequence-end marker's id is
-discarded (§4.9), so `EndSequence` carries none.
-
-Three decode behaviours are worth knowing before you write the callbacks:
-
-* **A field the destination does not bind is not an error.** An unknown id, and
-  a field whose wire type contradicts the one your schema declares
-  (MESSAGE_SPEC §7.3), simply land in no arm: the destination is untouched and
-  the decode stays valid — the same bytes decode fine for a peer whose schema
-  declares the other type. Framing still wins: a reserved fixlen subtype or a
-  count past `ARRAY_MAX` is `ErrInvalidMsg` either way.
-* **An integer array's element type bounds validity.** Elements arrive one at a
-  time, widened to 64 bits, and narrowing them is yours to check: an element the
-  schema's width cannot hold must be `ErrInvalidMsg`, never quietly masked down.
-  Check it in `ArrayUnsigned` / `ArraySigned` as the element goes past — that is
-  what keeps a message INVALID rather than INCOMPLETE when the array behind the
-  offending element is truncated.
-* **Receiver-side limits are yours to apply** (below).
-
-**A sub-tree you have no destination for is declined whole.** Return `nil` from
-`BeginSequence` and nothing under it is delivered and nothing under it is built,
-however deep it goes — the bytes are still parsed, so the field after it resyncs
-exactly.
+Integer array elements arrive as 64-bit values. Check them against the declared width before
+narrowing them. `BeginSequence` returns the visitor for the nested message, or `nil` to skip
+it:
 
 ```go
 func (m *Point) BeginSequence(id sofab.ID) (sofab.Visitor, error) {
@@ -266,18 +220,8 @@ func (m *Point) BeginSequence(id sofab.ID) (sofab.Visitor, error) {
 
 #### Receiver-side limits
 
-`max_dyn_array_count` / `max_dyn_string_len` / `max_dyn_blob_len` cap what a
-decode will materialize from a size the *sender* chose. Exceeding one is
-`ErrLimitExceeded` — deployment policy, never `ErrInvalidMsg`, since the same
-bytes decode under a looser cap.
-
-**The decoder holds no cap and there is no option that gives it one.** The
-numbers belong to the layer that knows the schema and the deployment, so the
-*destination* applies them, at the count or length word, before any allocation.
-Where the schema states a `count:`/`maxlen:` that bound governs instead, and its
-violation is `ErrInvalidMsg`; the two are never both in play on one field.
-
-For a scalar or a native array that is your own callback, one `if` per arm:
+The library has no built-in limits. For a single field or a numeric array, compare in your
+callback:
 
 ```go
 func (m *Msg) ArrayBegin(id sofab.ID, kind sofab.ArrayKind, count int) error {
@@ -291,12 +235,9 @@ func (m *Msg) ArrayBegin(id sofab.ID, kind sofab.ArrayKind, count int) error {
 }
 ```
 
-For a wrapper array the collector owns the whole thing, so both sets of numbers
-are **constructor arguments**: a `Bounds` for what the schema declares
-(`Count` from `count:`, `ElemLen` from `maxlen:`; non-positive means the schema
-declares none) and a `Caps` for the three §6.2.1 receiver caps under their own
-names. The matrix collectors take a second `Bounds` for a row's own element
-count.
+For an array of strings, blobs, structs or arrays, pass the limits to the collector.
+`Bounds` holds the schema's limits, `Caps` the configured ones for fields without a limit in
+the schema:
 
 ```go
 caps := sofab.Caps{
@@ -309,32 +250,13 @@ sofab.NewStringSeq(&m.Tags, sofab.Bounds{}, caps)               // schema declar
 sofab.NewStringSeq(&m.Names, sofab.Bounds{Count: 4, ElemLen: 8}, caps) // both declared: caps inert
 ```
 
-They are arguments and not settable fields on purpose. A struct literal lets
-Go's zero value slip a missing cap through in silence, and §6.2.1 admits *"no
-unset state and no unlimited mode"* — so leaving one out has to fail, and it
-fails at compile time.
-
-There is deliberately **no fallback** for a cap that is nonetheless missing —
-in particular not `ARRAY_MAX`. §6.2.1: *"a format ceiling reached because no cap
-was stated is the format's bound, not a receiver cap, and a port MUST NOT
-present it as one."* A schema-unbounded field reached with a non-positive cap is
-a defect in the **call**, and answers `ErrArgument` (§6.3's `InvalidArgument`) —
-not `ErrLimitExceeded`, which would promise a limit to raise that was never
-configured. A caller that genuinely wants the ceiling as its policy passes it;
-then the number is the caller's, which is the whole point.
-
-A field the destination never binds — an unknown id, or a wire type that
-contradicts the schema — is capped by nothing, which is the point: it is walked,
-not materialized, so a decode that steps over an over-cap field it was never
-going to read stays complete.
+| Error | Meaning |
+|---|---|
+| `ErrInvalidMsg` | a limit from the schema was exceeded |
+| `ErrLimitExceeded` | a configured limit was exceeded |
+| `ErrArgument` | a limit is needed, but the one passed is not positive |
 
 ### Deserialize stream
-
-The same visitor reads a stream, through the surface everything else is built
-on: hand `Feed` whatever bytes you have. Every call returns the outcome for the
-bytes consumed so far, so there is no finish step — the status *is* the answer,
-and whether an `Incomplete` is a truncation is your framing's call, not the
-decoder's.
 
 ```go
 d := sofab.NewDecoder(m) // m is the *Point above; construct once, Reset per message
@@ -356,24 +278,27 @@ for {
 }
 ```
 
-`Decoder.FeedFrom(r, scratch)` is that loop, for an `io.Reader`. The scratch
-buffer is yours: this package sizes no buffer from a stream.
+| Outcome | Meaning |
+|---|---|
+| `Complete` | the bytes end at a field boundary |
+| `Incomplete` | the bytes end inside a field or an open sequence; feed more, or treat it as truncation at the end of input |
+| `Invalid` | the error says why; the decoder stays in this state until `Reset` |
 
-**One decoder, many messages.** Construction is the only allocating step;
-`Reset(v)` rebinds a destination and clears every trace of the message before it,
-allocating nothing. `AcceptBytes` takes its decoder from a pool, so it allocates
-one only when the pool is empty.
-
-Whatever a callback receives is valid only until it returns — see
-[Memory handling](#memory-handling).
+There is no finish step. `Decoder.FeedFrom(r, scratch)` is the same loop for an `io.Reader`.
+`Reset(v)` starts the next message without allocating; `AcceptBytes` takes its decoder from
+a pool.
 
 ### Code generator
 
-The common case is driving the runtime through generated object code. Per
-message `sofabgen` emits the streaming pair `Serialize(*sofab.Encoder)` and the
-`sofab.Visitor` methods, plus the one-shot `Encode()` / `Decode<Name>(data)`
-wrappers and their streaming twins `EncodeTo(io.Writer)` /
-`Decode<Name>From(io.Reader)`. A hand-written stand-in:
+`sofabgen --lang go` emits one type per message:
+
+| Member | Purpose |
+|---|---|
+| `Encode()`, `Decode<Name>(data)` | one-shot |
+| `EncodeTo(io.Writer)`, `Decode<Name>From(io.Reader)` | streaming |
+| `Serialize(*sofab.Encoder)` and the `sofab.Visitor` methods | what the others are built on |
+
+A hand-written stand-in:
 
 ```go
 // generated by: sofabgen --lang go
@@ -420,206 +345,70 @@ wire, _ := (&Point{X: 3, Y: 4}).Encode()
 got, _ := DecodePoint(wire) // got.X == 3, got.Y == 4
 ```
 
-Generated code brings no array machinery of its own. An array of strings, blobs,
-structs/unions or arrays arrives as a nested sequence whose child ids are the
-element indices, and rebuilding a slice from those events is the same code for
-every schema, so it lives here: `VisitorBase`, `StringSeq` / `BlobSeq` /
-`MessageSeq` (built with `NewMessageSeqInit` when the element declares
-non-zero defaults) / `NestedSeq`, the matrix collectors with `PlaceRow`, and
-`PayloadAcc` for the pieces a payload arrives in. Each takes its bounds as
-fields — the schema's `count:`/`maxlen:` and the receiver caps beside them (see
-[Receiver-side limits](#receiver-side-limits)) — so a corelib that knows no
-schema still applies the schema's numbers.
+Helpers that generated code uses, and that you can use too:
+
+| Symbol | Purpose |
+|---|---|
+| `VisitorBase` | no-op `Visitor` methods |
+| `NewStringSeq`, `NewBlobSeq` | collect an array of strings or blobs |
+| `NewMessageSeq`, `NewMessageSeqInit`, `NestedSeq` | collect an array of structs (`Init`: with non-zero defaults) or of arrays |
+| matrix collectors, `PlaceRow` | collect an array of numeric arrays |
+| `PayloadAcc` | join a string or blob that arrives in pieces |
 
 ## Memory handling
 
-**Encoder — output buffer.** Every write copies its bytes into the active
-buffer, so caller strings and slices may be reused immediately on every form.
-You **must call `Flush`** to push the tail and surface a late write error.
-
-| Constructor | Who owns the buffer | When it fills |
+| Constructor | Output buffer | When it is full |
 |---|---|---|
-| `NewEncoder(w)` | this package: a fixed 512 B scratch window, sized once at construction and never grown | flushed to `w`, then reused |
-| `NewEncoderBuffer(buf, offset)` | you | nothing to flush to — the encode stops with `ErrBufferFull` |
-| `NewEncoderSink(buf, offset, sink)` | you | handed to `sink`, then reused, or replaced via `SetBuffer` |
+| `NewEncoder(w)` | 512 bytes, allocated once by the encoder | written to `w`, then reused |
+| `NewEncoderBuffer(buf, offset)` | yours | the encode stops with `ErrBufferFull` |
+| `NewEncoderSink(buf, offset, sink)` | yours | handed to `sink`, then reused or replaced by `SetBuffer` |
 
-A caller-supplied buffer is never grown, reallocated or replaced behind your
-back, and the encoder writes only between `offset` and the end of it. `Bytes()`
-returns what has been written into the active buffer since it was installed.
+| Buffer | Owner | Must stay valid |
+|---|---|---|
+| Values passed to a write | caller | until the write returns |
+| Bytes handed to a sink | owner of the output buffer | until the sink returns; copy them, or take the buffer |
+| Input chunk | caller | during the `Feed` call |
+| `chunk` in a callback | caller (a range of the input chunk) | until the callback returns; copy what you keep |
 
-**`MIN_OUTPUT_BUFFER` = 20** (`sofab.MinOutputBuffer`) is the smallest buffer
-accepted **for streaming**: `len(buf)-offset` must be at least 20 for a buffer
-installed *with a sink*, at `NewEncoderSink` and at every mid-stream
-`SetBuffer`, and an undersized one is rejected there with `ErrArgument` rather
-than partway through a message. The value is what this encoder reserves as one
-contiguous piece — a field header varint plus a 64-bit value varint, 2 × 10. It
-never splits an atomic unit; a `string`/blob payload it splits freely, so a
-payload far larger than the buffer streams through it. A buffer installed
-**without** a sink has no minimum: a message that encodes to two bytes encodes
-into a two-byte buffer.
-
-A sink is **only ever** handed memory inside the installed output buffer. There
-is no second case to handle: a `string` or blob payload is copied through the
-buffer however large it is, and there is no option that changes that.
-
-**Decoder — input bytes, and nothing that outlives the call.** The bytes being
-parsed are yours: the chunk you passed to `Feed`, or the scratch buffer
-`FeedFrom` reads into. A chunk is borrowed only for the duration of that one
-call — once it returns you may reuse, overwrite or free it and the decode is
-unaffected.
-
-**Whatever a callback receives is valid only until that callback returns** — a
-caller that keeps a value copies it first. That holds on the one-shot path
-exactly as on the streaming one; no value the decoder produces is readable after
-the call that delivered it, and there is no payload-position getter and no
-"valid until the next feed" value. A `String`/`Bytes` chunk is a window into the
-bytes *you* fed, so keeping it means copying it — exactly as `io.Reader.Read`'s
-contract works.
-
-**The codec allocates nothing after construction, on either side.** No buffer,
-no accumulator and no destination is sized from a wire count or a wire length,
-anywhere. That is what the piecewise callback surface buys: a value that needs
-storage is handed over in pieces and the *destination's* storage takes it.
-`TestNoAllocationsAfterConstruction` asserts zero for every encoder form and
-`TestDecodeAllocatesNothingAfterConstruction` asserts zero for a decode — a
-small message and a 12 KB one, whole and one byte at a time.
-
-The decoder's own state is sized once, in `NewDecoder`: the parse stack to
-`MaxDepth`, the landing zone to the widest fixlen element. Nothing on the wire
-chooses those sizes and nothing grows afterwards. `AcceptBytes` constructs a
-decoder only when its pool is empty — the one allocation on that path, and it does
-not move with the message (`TestAcceptBytesAllocatesOnlyItsDecoder`).
-
-`collectors.go` and `payload.go` are the **static helper layer**: they ship here
-for reuse by the generated layer, are never used by the codec itself, and
-allocate on the generated layer's behalf. A wrapper array's length is only known
-when the array ends, so `StringSeq`/`BlobSeq`/`MessageSeq` grow their container
-as elements arrive — geometrically, via Go's `append`, so a sparse array does
-not cost O(n²) copies (`TestSequenceGrowthIsGeometric`). That is the one
-allocation shape where growth is correct, and it is deliberately outside the
-codec. It is also why the receiver caps live on the collectors: a cap bounds an
-allocation, and this is the layer that makes one.
+- **Your output buffer** is never grown or reallocated, and the encoder writes only from
+  `offset` to its end. A sink only ever receives memory inside the installed buffer.
+- **`MIN_OUTPUT_BUFFER` is `20`** (`sofab.MinOutputBuffer`). It applies to
+  `len(buf)-offset` of a buffer installed with a sink; a smaller one is refused with
+  `ErrArgument` at `NewEncoderSink` or `SetBuffer`. Without a sink there is no minimum.
+- **No wire value decides an allocation in the codec.** It allocates in the constructors
+  only, and there is no library-owned buffer for a field cut by a chunk boundary. Decoded
+  values land in the fields of your visitor.
+- **The helpers allocate** on behalf of generated code: the collectors and `PayloadAcc`.
+- **NaN** is always written as `0x7FC00000` (fp32) or `0x7FF8000000000000` (fp64). Its sign
+  and payload are lost.
 
 ## Build & test
 
 ```bash
-go build ./...           # build
-go vet ./...             # static analysis
-go test ./...            # unit + roundtrip + example tests
-go test ./... -race      # with the race detector
-go test ./... -cover     # with coverage
-
-# The documented footprint build, with the validator compiled out. CI runs it too.
-go test -tags sofab_no_strict_utf8 ./...
-
-# The shared vector suite on its own. Run this way it prints how many vectors
-# and how many checks each scenario executed; `go test ./...` buffers a passing
-# package's output away, so the counts only appear per package.
-go test ./tests/
-SOFAB_VECTOR_SUMMARY=/tmp/vectors.txt go test ./tests/   # same, also written to a file
+go build ./...
+go vet ./...
+go test ./...                                # all tests
+go test ./... -race                          # with the race detector
+go test ./... -cover                         # with coverage
+go test -tags sofab_no_strict_utf8 ./...     # the build without the UTF-8 check
+go test ./tests/                             # shared vectors; prints how many ran
 ```
 
-Tests cover the shared conformance suite (`vectors_test.go`), chunked and
-byte-at-a-time streaming that resumes at any boundary (`streaming_test.go`),
-byte-exact encode/decode, the visitor path (`visitor_test.go`), the push surface
-and its chunk invariance (`feed_test.go`), roundtrip value preservation, and a
-generated-code-style walkthrough (`example_test.go`). The malformed and
-truncated inputs are declared once as `malformedCases` in `malformed_test.go`
-and driven at every chunking, so a new case holds them all by construction. `alloc_conformance_test.go` carries the
-allocation measurement, and `readme_example_test.go` compiles and runs the
-generated-code example in this README so the docs cannot drift from the API.
-
-`assets/test_vectors.json` is copied verbatim from `corelib-c-cpp`, which owns
-it, along with the format description
-([`test_vectors_README.md`](https://github.com/sofa-buffers/corelib-c-cpp/blob/main/assets/test_vectors_README.md)).
-A daily CI job (`.github/workflows/shared-vectors.yml`) compares this copy's sha256 against that file on `corelib-c-cpp@main`, so a copy left behind by an upstream change is reported rather than going unnoticed.
-Every vector that carries `skip_ids` is also replayed with those ids left
-unread — at every nesting level, and one byte at a time — so a field the
-receiver declines is proven to be walked to exactly its last byte whatever its
-wire type. `vectors_report_test.go` states what ran and guards the corpus
-against silently shrinking, including that the skip matrix really covers all 100
-(read, skipped) construct pairs. Where the shared corpus stops,
-`skip_count_width_test.go` continues: it skips arrays and payloads whose element
-count or length crosses each varint width boundary (127/128, 16383/16384), which
-the shared vectors reach only at 130. `sequence_growth_test.go` runs the file's third block (CORELIB_PLAN §7.2
-item 8): a wrapper array carries no element count, so its length is *highest
-present id + 1* and the container grows as elements arrive — in the collector
-layer, never in the codec. Two ports that grow differently emit identical bytes,
-so those cases are keyed by a delivery sequence of element ids instead, and the
-port builds the message itself and asserts the resulting container length and
-outcome. Growth geometry is pinned separately, by
-`TestSequenceGrowthIsGeometric` in `collectors_test.go`. `header_limits_test.go`
-runs the file's fourth block (CORELIB_PLAN §6.2.1/§6.3): bytes that *declare* a
-length or a count and then end, with no payload behind them. The ceiling is
-decided at that word, before the payload is asked for, so the answer is the
-ceiling's and it is terminal — a further feed re-raises it rather than resuming.
-Which ceiling speaks is the subject: a schema `maxlen` makes the breach
-`ErrInvalidMsg`, a §6.2.1 receiver cap makes it `ErrLimitExceeded`, and two cases
-carry identical bytes under the two ceilings to keep them apart. Every rejection
-is paired with an in-cap control that must still answer INCOMPLETE, and
-`TestHeaderLimitsNegativeControl` replays the rejections with the ceilings lifted
-to show the verdicts come from the guard. `header_limits_nested_test.go` runs the
-file's fifth block, which is that same assertion one or two sequence frames
-deeper: each case names in `frames` the chain of sequence ids its field is nested
-in, and the ceiling has to bind to the destination at the *innermost* depth — the
-object `BeginSequence` handed back, not the top-level receiver. Depth is its own
-axis because a port can cap the top-level receiver and leave every nested one
-uncapped, which no flat case can see. These messages end with their frames still
-open, so an unrelated rejection would pass the forward pass unnoticed; the
-negative control is what rules that out, lifting the same kind of ceiling the
-case states above what it declares and requiring the answer to change.
+The shared conformance vectors are in `assets/`, copied from `corelib-c-cpp`; a daily job
+checks that the copy is current.
 
 ## Benchmarks
 
-`cmd/perfbench` runs the shared corelib workloads in the common output format,
-so implementations compare directly. Throughput is measured on process CPU time
-(user + system), not wall-clock.
-
 ```bash
-go run ./cmd/perfbench bench   # throughput table (MB/s, MB = 1e6) over a ~1s CPU-time loop
-go run ./cmd/perfbench perf    # per-op cost (ns/op + MB/s) for the 12-field message
+go run ./cmd/perfbench bench           # throughput in MB/s
+go run ./cmd/perfbench perf            # time per operation
+bash bench/run_callgrind.sh            # instructions per operation (needs valgrind)
+bash bench/profile.sh decode_typical   # the same for one workload, per function
+go test -run '^$' -bench . -benchmem -count=8 -cpu=1 -benchtime=300ms   # with allocations
 ```
 
-`bench` prints one row per shared dataset, each driven through the API a real
-caller uses:
+Workloads and output format are the same for every SofaBuffers library ([BENCH_SPEC](https://github.com/sofa-buffers/documentation/blob/main/BENCH_SPEC.md)). The
+instruction counts do not depend on the machine's speed; the others do.
+The `blob 1MB` rows mostly measure memory bandwidth. Compare them with each other only.
 
-| Row | How it is driven |
-|---|---|
-| `encode: u64 array (1000)`, `encode: typical message`, `encode: composite` | a caller-supplied buffer (`NewEncoderBuffer`), no sink |
-| `encode: blob 1MB one-shot` | one caller buffer of exactly 1,000,005 bytes, no sink |
-| `encode: blob 1MB streaming` | a 4096-byte caller buffer with a flush sink, so the megabyte is copied through it in ~245 flushes |
-| `decode: blob 1MB` | fed to `Feed` in 4096-byte chunks and copied into a destination sized once at setup, so peak memory is that destination and not the message |
-| `decode: composite` / `decode: composite skip-all` | the whole message read into a visitor, versus one that declines every sub-sequence |
-
-The two `blob 1MB` rows are bandwidth-bound — a million of their bytes are
-payload — so read them against each other rather than as a statement about the
-library. The `composite` message is the one that reaches what the flat datasets
-do not: a wrapper array of 64 string elements, 320 bytes of 1- to 4-byte UTF-8,
-nesting at depth 3, a field equal to its default that the encoder must omit, and
-a two-byte field header. Its encoded size is 956 bytes on every port, as the
-`perf` message's is 170 and the blob's 1,000,005 — the three cross-language
-parity checks.
-
-### Instruction cost
-
-`run_callgrind.sh` is the third tool of the shared set, reporting
-machine-independent instructions per op. Every workload is also a single-shot
-subcommand (`perfbench workloads` lists them) that runs the op warm first, so
-the reported number is a steady-state cost with setup excluded.
-
-```bash
-bash bench/run_callgrind.sh           # Ir/op table over every workload
-bash bench/profile.sh decode_typical  # per-function breakdown of one workload
-```
-
-Both need `valgrind`, which the dev container installs. `go test` benchmarks in
-`decode_bench_test.go` and `encode_bench_test.go` drive two workloads through
-each API shape with `-benchmem`, so an allocation added to a hot path shows up
-as a number:
-
-```bash
-go test -run '^$' -bench . -benchmem -count=8 -cpu=1 -benchtime=300ms
-```
-
-Use `-count=8` with `benchstat`: on a shared machine a single run varies by more
-than most codec changes are worth.
+Results for all languages are in the [arena](https://github.com/sofa-buffers/arena).
