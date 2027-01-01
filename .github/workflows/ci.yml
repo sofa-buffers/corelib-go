@@ -139,6 +139,30 @@ jobs:
       - name: Test (race)
         run: go test -race -tags sofab_no_strict_utf8 ./...
 
+  # Floats and the block copies depend on the byte order. All other jobs run on
+  # little-endian machines.
+  big-endian:
+    name: Big endian (s390x)
+    needs: [lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+
+      - name: Install the emulator
+        run: |
+          for i in 1 2 3; do sudo apt-get update -qq && break || sleep 10; done
+          sudo apt-get install -y -qq qemu-user
+
+      - name: Test
+        run: GOARCH=s390x go test -count=1 -exec qemu-s390x . ./tests/
+
   vectors:
     # The shared conformance corpus (assets/test_vectors.json, copied verbatim
     # from corelib-c-cpp -- CORELIB_PLAN §7.1/§8) gets its own job so the run
