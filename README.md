@@ -395,7 +395,7 @@ go test ./tests/                             # shared vectors; prints how many r
 ```
 
 The shared conformance vectors are in `assets/`, copied from `corelib-c-cpp`; a daily job
-checks that the copy is current.
+checks that the copy is current. CI also runs the tests on a big-endian machine (s390x, emulated).
 
 ## Benchmarks
 
